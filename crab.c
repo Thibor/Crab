@@ -2,19 +2,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include <windows.h>
 
 #define MAX_PLY 64
 #define MAX_MOVE 256
 #define MATE 32000
 #define INF 32001
-#define S8 signed __int8
-#define U8 unsigned __int8
-#define S16 signed __int16
-#define U16 unsigned __int16
-#define U32 unsigned __int32
-#define S64 signed __int64
-#define U64 unsigned __int64
 #define FALSE 0
 #define TRUE 1
 #define NAME "Crab"
@@ -37,7 +31,7 @@
 #define FILE_G_BB 0x4040404040404040ULL
 #define FILE_H_BB 0x8080808080808080ULL
 #define BIT(square) (1ULL << (square))
-#define GET_TIME() GetTickCount64()
+#define GET_TIME() ( (clock() * 1000) / CLOCKS_PER_SEC)
 #define LSB(bitboard) _tzcnt_u64(bitboard)
 #define COUNT(bitboard) _mm_popcnt_u64(bitboard)
 #define FLIP_SQ(sq) ((sq)^0x38)
@@ -60,6 +54,15 @@ enum Square {
 	SQ_A8, SQ_B8, SQ_C8, SQ_D8, SQ_E8, SQ_F8, SQ_G8, SQ_H8,
 	SQ_NB
 };
+
+typedef signed char S8;
+typedef unsigned char U8;
+typedef signed short S16;
+typedef unsigned short U16;
+typedef signed int S32;
+typedef unsigned int U32;
+typedef signed long long S64;
+typedef unsigned long long U64;
 
 typedef struct {
 	U8 flipped;
@@ -123,7 +126,7 @@ int eg_pst[PT_NB][64];
 U64 ttMask;
 Position pos;
 SearchInfo info;
-Stack ss[128];
+Stack stack[128];
 TTEntry* tt;
 int LINEAR_REDUCTION[64][64];
 int boardCastle[64] = {
@@ -141,7 +144,7 @@ void UciCommand(char* line);
 
 static inline void TTClear() { memset(tt, 0, sizeof(TTEntry) * (ttMask + 1)); };
 static inline void HHClear() { memset(hh, 0, sizeof(hh)); }
-static inline void SSClear() { memset(ss, 0, sizeof(ss)); }
+static inline void StackClear() { memset(stack, 0, sizeof(stack)); }
 static inline U64 East(const U64 bb) { return (bb << 1) & ~FILE_A_BB; }
 static inline U64 West(const U64 bb) { return (bb >> 1) & ~FILE_H_BB; }
 static inline U64 North(const U64 bb) { return bb << 8; }
@@ -243,7 +246,8 @@ static U64 GetHash(const Position* pos) {
 	}
 	if (pos->ep)
 		hash ^= keys[12 * 64 + LSB(pos->ep)];
-	hash ^= keys[13 * 64 + pos->castleFlags];
+	if(pos->castleFlags)
+		hash ^= keys[13 * 64 + pos->castleFlags];
 	return hash;
 }
 
@@ -259,11 +263,11 @@ static void PrintBoard(Position* pos) {
 		printf(" %d |", r + 1);
 		for (int f = 0; f < 8; f++) {
 			int sq = r * 8 + f;
-			int piece = PieceTypeOn(&npos, sq);
-			if (npos.color[0] & (1ull << sq))
-				printf(" %c |", "ANBRQK "[piece]);
+			int pt = PieceTypeOn(&npos, sq);
+			if (npos.color[0] & BIT(sq))
+				printf(" %c |", "ANBRQK "[pt]);
 			else
-				printf(" %c |", "anbrqk "[piece]);
+				printf(" %c |", "anbrqk "[pt]);
 		}
 		printf(" %d \n", r + 1);
 	}
@@ -435,8 +439,8 @@ static void InitPst() {
 			int center = Center(rank, file);
 			switch (pt) {
 			case PAWN:
-				mg += file == FILE_D || file == FILE_E ? (7-rank) : 0;
-				eg += (7- rank) * 4;
+				mg += file == FILE_D || file == FILE_E ? rank : 0;
+				eg += rank * 4;
 				break;
 			case KNIGHT:
 			case BISHOP:
@@ -450,8 +454,8 @@ static void InitPst() {
 				eg += center;
 				break;
 			}
-			mg_pst[pt][FLIP_SQ(sq)] = mg;
-			eg_pst[pt][FLIP_SQ(sq)] = eg;
+			mg_pst[pt][sq] = mg;
+			eg_pst[pt][sq] = eg;
 		}
 }
 
@@ -565,7 +569,7 @@ static int MakeMove(Position* pos, const Move* move) {
 	return !IsAttacked(pos, LSB(pos->color[1] & pos->pieces[KING]), 0);
 }
 
-static char* MoveToUci(Move move, int flip) {
+static char* MoveToStr(Move move, int flip) {
 	static char str[6] = { 0 };
 	str[0] = 'a' + FileOf(move.from);
 	str[1] = '1' + (flip ? (7 - RankOf(move.from)) : RankOf(move.from));
@@ -575,7 +579,7 @@ static char* MoveToUci(Move move, int flip) {
 	return str;
 }
 
-static Move UciToMove(char* s, int flip) {
+static Move StrToMove(char* s, int flip) {
 	Move m;
 	m.from = (s[0] - 'a');
 	int f = (s[1] - '1');
@@ -583,25 +587,9 @@ static Move UciToMove(char* s, int flip) {
 	m.to = (s[2] - 'a');
 	f = (s[3] - '1');
 	m.to += 8 * (flip ? 7 - f : f);
-	m.promo = PT_NB;
-	switch (s[4]) {
-	case 'N':
-	case 'n':
-		m.promo = KNIGHT;
-		break;
-	case 'B':
-	case 'b':
-		m.promo = BISHOP;
-		break;
-	case 'R':
-	case 'r':
-		m.promo = ROOK;
-		break;
-	case 'Q':
-	case 'q':
-		m.promo = QUEEN;
-		break;
-	}
+	char* c = "_nbrq";
+	int i = strchr(c, tolower(s[4])) - c;
+	m.promo = (i > 0) && (i < 5) ? i : PT_NB;
 	return m;
 }
 
@@ -666,7 +654,6 @@ static int EvalPosition(Position* pos) {
 					scoreEg += value;
 					scoreMg += value >> 1;
 				}
-				//if (pt == PAWN)printf("%d ", eg_pst[pt][sq]);
 			}
 		}
 		U64 bbStart0 = pos->color[0] & pos->pieces[KING];
@@ -702,7 +689,7 @@ static void PrintPv(const Position* pos, const Move move) {
 	const Position npos = *pos;
 	if (!MakeMove(&npos, &move))
 		return;
-	printf(" %s", MoveToUci(move, pos->flipped));
+	printf(" %s", MoveToStr(move, pos->flipped));
 	const U64 hash = GetHash(&npos);
 	TTEntry* tt_entry = tt + (hash & ttMask);
 	if (tt_entry->hash != hash || IsRepetition(&npos, hash))
@@ -729,7 +716,7 @@ static void PrintInfo(Position* pos, int depth, int score) {
 	printf(" time %lld", GET_TIME() - info.timeStart);
 	printf(" nodes %lld", info.nodes);
 	printf(" hashfull %d pv", Permill());
-	PrintPv(pos, ss[0].move);
+	PrintPv(pos, stack[0].move);
 	printf("\n");
 }
 
@@ -769,8 +756,8 @@ static S16 SearchAlpha(Position* pos, int alpha, int beta, int depth, int ply, i
 
 	int ttScore = 0;
 	TTEntry* ttEntry = tt + (hash & ttMask);
-	ss[ply + 1].move.move = 0;
-	Move ttMove = ss[ply + 1].move;
+	stack[ply + 1].move.move = 0;
+	Move ttMove = stack[ply + 1].move;
 	int inPv = beta - alpha > 1;
 	if (ttEntry->hash == hash) {
 		ttMove = ttEntry->move;
@@ -783,7 +770,7 @@ static S16 SearchAlpha(Position* pos, int alpha, int beta, int depth, int ply, i
 	}
 	else
 		depth -= depth > 3;
-	int staticEval = ss[ply].score = EvalPosition(pos);
+	int staticEval = stack[ply].score = EvalPosition(pos);
 	if (ply >= MAX_PLY - 1)
 		return staticEval;
 	if (inQuiescence && alpha < staticEval) {
@@ -791,7 +778,7 @@ static S16 SearchAlpha(Position* pos, int alpha, int beta, int depth, int ply, i
 		if (alpha >= beta)
 			return beta;
 	}
-	const int improving = ply > 1 && staticEval > ss[ply - 2].score;
+	const int improving = ply > 1 && staticEval > stack[ply - 2].score;
 	if (ply && !inQuiescence && !inCheck && !inPv) {
 
 		// Reverse futility pruning
@@ -819,6 +806,7 @@ static S16 SearchAlpha(Position* pos, int alpha, int beta, int depth, int ply, i
 	Move movesList[MAX_MOVE];
 	Move quietList[MAX_MOVE];
 	S64 scoreList[MAX_MOVE];
+	S32 best_score = inQuiescence ? staticEval : -INF;
 	const int movesCount = GenerateMoves(pos, movesList, inQuiescence);
 	for (int j = 0; j < movesCount; ++j) {
 		Move m = movesList[j];
@@ -828,9 +816,9 @@ static S16 SearchAlpha(Position* pos, int alpha, int beta, int depth, int ply, i
 			scoreList[j] = BIT(62);
 		else if (ptDes != PT_NB)
 			scoreList[j] = BIT(54) + ptDes * 10 - ptSou;
-		else if (m.move == ss[ply].killer1.move)
+		else if (m.move == stack[ply].killer1.move)
 			scoreList[j] = BIT(49);
-		else if (m.move == ss[ply].killer2.move)
+		else if (m.move == stack[ply].killer2.move)
 			scoreList[j] = BIT(48);
 		else
 			scoreList[j] = hh[pos->flipped][m.from][m.to];
@@ -879,17 +867,18 @@ static S16 SearchAlpha(Position* pos, int alpha, int beta, int depth, int ply, i
 		if (info.stop)
 			break;
 		legalCount++;
+		if (best_score < score)best_score = score;
 		if (alpha < score) {
 			alpha = score;
 			ttFlag = TT_EXACT;
-			ss[ply].move = move;
+			stack[ply].move = move;
 			if (!ply && info.post)
 				PrintInfo(pos, depth, score);
 			if (alpha >= beta) {
 				ttFlag = TT_LOWER;
 				if (!gain) {
-					ss[ply].killer2 = ss[ply].killer1;
-					ss[ply].killer1 = move;
+					stack[ply].killer2 = stack[ply].killer1;
+					stack[ply].killer1 = move;
 				}
 				int bonus = depth * depth;
 				hh[pos->flipped][move.from][move.to] +=
@@ -908,19 +897,19 @@ static S16 SearchAlpha(Position* pos, int alpha, int beta, int depth, int ply, i
 	if (info.stop)
 		return 0;
 	ttEntry->hash = hash;
-	if(ss[ply].move.move)
-		ttEntry->move.move = ss[ply].move.move;
+	if(stack[ply].move.move)
+		ttEntry->move.move = stack[ply].move.move;
 	ttEntry->depth = max(0, depth);
-	ttEntry->score = ScoreToTT(alpha, ply);
+	ttEntry->score = ScoreToTT(best_score, ply);
 	ttEntry->flag = ttFlag;
 	if (!legalCount && !inQuiescence)
 		return inCheck ? ply - MATE : 0;
-	return alpha;
+	return best_score;
 }
 
 static void SearchIteratively(Position* pos) {
 	HHClear();
-	SSClear();
+	StackClear();
 	TTClear();
 	int score = 0;
 	int alpha = -MATE;
@@ -949,11 +938,8 @@ static void SearchIteratively(Position* pos) {
 		if (info.timeLimit && GET_TIME() - info.timeStart > info.timeLimit / 2)
 			break;
 	}
-	if (info.post) {
-		char* uci = MoveToUci(ss[0].move, pos->flipped);
-		printf("bestmove %s\n", uci);
-		fflush(stdout);
-	}
+	if (info.post)
+		printf("bestmove %s\n", MoveToStr(stack[0].move, pos->flipped));
 }
 
 static void ResetInfo() {
@@ -1065,7 +1051,7 @@ static void ParsePosition(Position* pos, char* ptr) {
 			ptr = ParseToken(ptr, token);
 			if (*token == '\0')
 				break;
-			Move m = UciToMove(token, pos->flipped);
+			Move m = StrToMove(token, pos->flipped);
 			historyHash[historyCount++] = GetHash(pos);
 			MakeMove(pos, &m);
 			if (!pos->move50)
